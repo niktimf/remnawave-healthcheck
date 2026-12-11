@@ -9,6 +9,7 @@ use crate::judge::{self, Collected, ProbeResult, ProbeStage, SshStage};
 use crate::telegram::Notifier;
 use anyhow::Result;
 use chrono::{NaiveDate, Utc};
+use remnawave_healthcheck_core::checks::edge::{EdgeLookup, EdgeName};
 use remnawave_healthcheck_core::checks::services::{
     self as service_checks, ExitPlan, ExitServices,
 };
@@ -20,7 +21,7 @@ use remnawave_healthcheck_core::model::{
 };
 use remnawave_healthcheck_core::report::{self, Outcome, Report};
 use remnawave_healthcheck_io::{
-    PanelClient, SshRunner, probe, services, tls, upstream, xhttp,
+    PanelClient, SshRunner, edge, probe, services, tls, upstream, xhttp,
 };
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -63,10 +64,11 @@ pub async fn run(config: Config) -> Result<Outcome> {
     );
     let now = Utc::now();
 
-    let (geo, ssh, tls, xhttp, probes, upstream, usage) = tokio::join!(
+    let (geo, ssh, tls, edge, xhttp, probes, upstream, usage) = tokio::join!(
         geocheck_all(&panel, &snapshot, &config),
         ssh_all(&snapshot, &config),
         tls_all(&snapshot, &config),
+        edge_all(&config),
         xhttp_all(&snapshot, &config),
         probe_all(&snapshot, &config),
         upstream_release(&config),
@@ -77,6 +79,7 @@ pub async fn run(config: Config) -> Result<Outcome> {
         geo,
         ssh,
         tls,
+        edge,
         xhttp,
         probes,
         upstream,
@@ -191,6 +194,21 @@ async fn tls_all(
             let label = endpoint.label();
             info!(%label, ?facts, "tls");
             (label, facts)
+        });
+    }
+    collect(set).await
+}
+
+/// Each configured edge name, resolved the way a mobile subscriber in Russia
+/// gets it.
+async fn edge_all(config: &Config) -> Vec<(EdgeName, EdgeLookup)> {
+    let mut set = JoinSet::new();
+    for name in config.judge.expected_edge.names().cloned() {
+        let timeout = config.edge_timeout;
+        set.spawn(async move {
+            let lookup = edge::resolve(edge::GOOGLE_DOH, &name, timeout).await;
+            info!(%name, ?lookup, "edge");
+            (name, lookup)
         });
     }
     collect(set).await

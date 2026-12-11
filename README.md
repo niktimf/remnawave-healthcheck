@@ -90,6 +90,17 @@ do its job (bad configuration, unreadable panel, undelivered Telegram message).
   expected in RU that refusal is listed under `not counted` and leaves the
   `services` row alone. A malformed list is a configuration error (exit code
   2).
+- **CDN edge address** — a CDN can move a resource to other edges without
+  notice, and a new edge may be outside the address lists mobile operators
+  let through while their whitelists are on. `REMNAWAVE_EXPECTED_EDGE`
+  (`assets.example.com=192.0.2.1|2001:db8::1,…`) lists the addresses each
+  edge name is known to resolve to. Each name's A and AAAA records are
+  asked of Google's DNS-over-HTTPS JSON API with a Russian mobile subnet as
+  EDNS Client Subnet, so the answer is the edge a subscriber there gets,
+  not the one the runner gets. One `edge <name>` row per name: an address
+  outside the list warns until it is added, and so does a name with no
+  address or a lookup that failed. Empty means no lookup; a malformed list
+  is a configuration error (exit code 2).
 - **From the panel's history** — yesterday's traffic of every enabled node,
   and on a node clients connect to also its users, against the median of
   the seven days before: a `usage trend` row per node that warns when

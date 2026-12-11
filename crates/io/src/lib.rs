@@ -1,6 +1,7 @@
 //! Fact collection: everything that talks to the panel, the nodes or the
 //! network lives here. Judging the facts is `remnawave_healthcheck_core`'s job.
 
+pub mod edge;
 pub mod geocheck;
 pub mod panel;
 pub mod probe;

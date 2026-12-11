@@ -3,6 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use remnawave_healthcheck_core::checks::channel::{self, Liveness, Target};
+use remnawave_healthcheck_core::checks::edge::{
+    EdgeLookup, EdgeName, ExpectedEdges,
+};
 use remnawave_healthcheck_core::checks::geo::GeoChecker;
 use remnawave_healthcheck_core::checks::panel::{
     self as panel_checks, PanelChecker,
@@ -24,6 +27,8 @@ pub struct Collected {
     pub geo: HashMap<String, GeoOutcome>,
     pub ssh: SshStage,
     pub tls: Vec<(String, TlsFacts)>,
+    /// What each configured edge name resolved to.
+    pub edge: Vec<(EdgeName, EdgeLookup)>,
     pub xhttp: Vec<(usize, XhttpFacts)>,
     pub probes: ProbeStage,
     /// The newest stable panel release upstream, when it was looked up.
@@ -87,6 +92,8 @@ pub struct Judge {
     pub usage: UsageChecker,
     pub cert_warn_days: u32,
     pub expected_youtube: ExpectedYoutube,
+    /// The addresses each CDN channel's edge name is known to resolve to.
+    pub expected_edge: ExpectedEdges,
     /// Named in the one row that stands in for the channels when the
     /// download target answered none of them.
     pub download_url: reqwest::Url,
@@ -110,6 +117,11 @@ impl Judge {
         results.extend(c.tls.iter().map(|(host, facts)| {
             tls::check(host, facts, now, self.cert_warn_days)
         }));
+        results.extend(
+            c.edge
+                .iter()
+                .map(|(name, lookup)| self.expected_edge.check(name, lookup)),
+        );
         results.extend(c.xhttp.iter().map(|(idx, facts)| {
             channel::xhttp(&snapshot.channels[*idx], facts)
         }));
@@ -338,6 +350,7 @@ mod tests {
                 "beta".to_string(),
                 healthy_ssh(),
             )])),
+            edge: vec![],
             tls: vec![(
                 "panel.example.com".into(),
                 TlsFacts {
@@ -395,6 +408,7 @@ mod tests {
                 "beta".to_string(),
                 SshOutcome::Unreachable("Connection refused".into()),
             )])),
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::SetupFailed("obtaining xray: boom".into()),
@@ -432,6 +446,7 @@ mod tests {
             ssh: SshStage::SetupFailed(
                 "writing the key file: permission denied".into(),
             ),
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::Skipped,
@@ -456,6 +471,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::new(),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::Skipped,
@@ -493,6 +509,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::new(),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: probed("192.0.2.20"),
@@ -534,6 +551,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::new(),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::Skipped,
@@ -581,6 +599,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::new(),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::Skipped,
@@ -638,6 +657,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::from([("beta".to_string(), healthy_geo())]),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::Done(vec![
@@ -762,6 +782,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::new(),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: ProbeStage::Skipped,
@@ -787,6 +808,41 @@ mod tests {
         assert_eq!(Report::of(&results).outcome(), Outcome::Ok);
     }
 
+    /// An edge that moved is a warning in the report, and it does not fail
+    /// the run: the channel may still work, the operator has to look.
+    #[test]
+    fn an_edge_on_a_new_address_is_a_warning_in_the_report() {
+        let s = snapshot();
+        let name: EdgeName = "assets.example.com".parse().unwrap();
+        let moved = EdgeLookup::Resolved(
+            ["198.51.100.7".parse().unwrap()].into_iter().collect(),
+        );
+        let collected = Collected {
+            geo: HashMap::new(),
+            ssh: SshStage::Skipped,
+            edge: vec![(name, moved)],
+            tls: vec![],
+            xhttp: vec![],
+            probes: ProbeStage::Skipped,
+            upstream: Reported::NotRead,
+            usage: UsageOutcome::Disabled,
+            services: Vec::new(),
+        };
+        let sut = Judge {
+            expected_edge: "assets.example.com=192.0.2.1".parse().unwrap(),
+            ..judge()
+        };
+
+        let results = sut.verdicts(&s, Utc::now(), collected);
+
+        let edge = by_name(&results, "edge assets.example.com");
+        assert_eq!(
+            (edge.severity, edge.detail.as_str()),
+            (Severity::Warn, "new 198.51.100.7 (known 192.0.2.1)")
+        );
+        assert_eq!(Report::of(&results).outcome(), Outcome::Ok);
+    }
+
     /// Without geocheck there is no address to compare the tunnel's exit
     /// against, and an unverified exit is not a passing one.
     #[test]
@@ -795,6 +851,7 @@ mod tests {
         let collected = Collected {
             geo: HashMap::new(),
             ssh: SshStage::Skipped,
+            edge: vec![],
             tls: vec![],
             xhttp: vec![],
             probes: probed("192.0.2.20"),

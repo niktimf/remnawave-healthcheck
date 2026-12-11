@@ -4,6 +4,7 @@
 use crate::judge::Judge;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use remnawave_healthcheck_core::checks::edge::ExpectedEdges;
 use remnawave_healthcheck_core::checks::geo::GeoChecker;
 use remnawave_healthcheck_core::checks::panel::PanelChecker;
 use remnawave_healthcheck_core::checks::ssh::SshChecker;
@@ -169,6 +170,12 @@ pub struct Args {
     /// expected, a YouTube Premium refusal is not counted
     #[arg(long, env = "REMNAWAVE_EXPECTED_YOUTUBE", default_value = "")]
     pub expected_youtube: String,
+    /// Addresses each CDN channel's edge name is known to resolve to:
+    /// `<host>=<address>|<address>` pairs separated by commas. Each name is
+    /// resolved the way a mobile subscriber in Russia gets it, and an
+    /// address outside its list warns
+    #[arg(long, env = "REMNAWAVE_EXPECTED_EDGE", default_value = "")]
+    pub expected_edge: String,
     /// Skip the download through each tunnel
     #[arg(long, env = "REMNAWAVE_NO_DOWNLOAD")]
     pub no_download: bool,
@@ -213,6 +220,7 @@ pub struct Config {
     pub panel_timeout: Duration,
     pub geocheck_timeout: Duration,
     pub tls_timeout: Duration,
+    pub edge_timeout: Duration,
     pub xhttp_timeout: Duration,
     pub service_timeout: Duration,
     pub usage_user_min_bytes: u64,
@@ -259,10 +267,10 @@ impl Config {
             os_version: args.device_os_version.clone(),
             model: args.device_model.clone(),
         });
-        let expected_youtube = args
-            .expected_youtube
-            .parse::<ExpectedYoutube>()
-            .context("REMNAWAVE_EXPECTED_YOUTUBE")?;
+        let expected_youtube: ExpectedYoutube =
+            expectation(&args.expected_youtube, "REMNAWAVE_EXPECTED_YOUTUBE")?;
+        let expected_edge: ExpectedEdges =
+            expectation(&args.expected_edge, "REMNAWAVE_EXPECTED_EDGE")?;
         let drop_ratio = DropRatio::try_from(args.usage_drop_ratio)
             .context("REMNAWAVE_USAGE_DROP_RATIO")?;
         let ssh_private_key = non_empty(args.ssh_private_key);
@@ -297,6 +305,7 @@ impl Config {
             panel_timeout: Duration::from_secs(args.panel_timeout_secs),
             geocheck_timeout: Duration::from_secs(args.geocheck_timeout_secs),
             tls_timeout: Duration::from_secs(10),
+            edge_timeout: Duration::from_secs(10),
             xhttp_timeout: Duration::from_secs(6),
             service_timeout: Duration::from_secs(args.service_timeout_secs),
             usage_user_min_bytes: args.usage_user_min_bytes,
@@ -321,6 +330,7 @@ impl Config {
                 },
                 cert_warn_days: args.cert_warn_days,
                 expected_youtube,
+                expected_edge,
                 download_url,
             },
             no_ssh: args.no_ssh,
@@ -348,6 +358,16 @@ fn download(args: &Args, url: &reqwest::Url) -> Option<DownloadTarget> {
 
 /// The URL is checked even with `--no-download`, so a typo surfaces the run
 /// it is made in.
+/// A list of expectations from one variable, refused with that variable
+/// named, so the message says what to fix.
+fn expectation<T>(text: &str, variable: &'static str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    text.parse::<T>().context(variable)
+}
+
 fn parse_download_url(args: &Args) -> Result<reqwest::Url> {
     reqwest::Url::parse(&args.download_url).with_context(|| {
         format!("REMNAWAVE_DOWNLOAD_URL is not a URL: {}", args.download_url)
@@ -460,6 +480,34 @@ mod tests {
             format!("{err:#}"),
             "REMNAWAVE_EXPECTED_YOUTUBE: 'node-a=RUS': 'RUS' is not a two-letter country code"
         );
+    }
+
+    #[test]
+    fn a_malformed_edge_expectation_is_refused_by_name() {
+        let args = args(&["--expected-edge", "assets.example.com=192.0.2.300"]);
+
+        let err = Config::from_args(args).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "REMNAWAVE_EXPECTED_EDGE: 'assets.example.com=192.0.2.300': \
+             '192.0.2.300' is not an IP address: invalid IP address syntax"
+        );
+    }
+
+    #[test]
+    fn an_edge_expectation_reaches_the_judge() {
+        let args = args(&["--expected-edge", "Assets.Example.com=192.0.2.1"]);
+
+        let config = Config::from_args(args).unwrap();
+
+        let names: Vec<String> = config
+            .judge
+            .expected_edge
+            .names()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, vec!["assets.example.com".to_string()]);
     }
 
     #[test]
