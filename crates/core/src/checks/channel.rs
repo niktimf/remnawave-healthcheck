@@ -436,6 +436,7 @@ mod tests {
             ..Default::default()
         };
         let profile = Profile {
+            updated_at: None,
             uuid: "p-exit".into(),
             name: "exit".into(),
             config: json!({

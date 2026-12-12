@@ -108,7 +108,7 @@ impl Judge {
         c: Collected,
     ) -> Vec<CheckResult> {
         let egress = egress_by_node(snapshot, &c.geo);
-        let mut results = self.panel.all(snapshot);
+        let mut results = self.panel.all(snapshot, now);
         results
             .push(panel_checks::version(&snapshot.panel_version, &c.upstream));
         results.extend(ssh_setup(&c.ssh));

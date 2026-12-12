@@ -426,6 +426,9 @@ pub struct Profile {
     pub uuid: String,
     pub name: String,
     pub config: Value,
+    /// When the panel last saved the profile (`updatedAt`). `None` when the
+    /// panel did not say.
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// Everything one run needs from the panel.

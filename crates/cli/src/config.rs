@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use remnawave_healthcheck_core::checks::edge::ExpectedEdges;
 use remnawave_healthcheck_core::checks::geo::GeoChecker;
-use remnawave_healthcheck_core::checks::panel::PanelChecker;
+use remnawave_healthcheck_core::checks::panel::{
+    PanelChecker, UnmonitoredInbounds,
+};
 use remnawave_healthcheck_core::checks::ssh::SshChecker;
 use remnawave_healthcheck_core::checks::usage::{DropRatio, UsageChecker};
 use remnawave_healthcheck_core::checks::youtube::ExpectedYoutube;
@@ -107,9 +109,6 @@ pub struct Args {
     /// Warn this many days before a certificate expires (nodes, panel, subscription host, TLS channels)
     #[arg(long, env = "REMNAWAVE_CERT_WARN_DAYS", default_value_t = 14)]
     pub cert_warn_days: u32,
-    /// Warn when xray has run this many days without a config push
-    #[arg(long, env = "REMNAWAVE_CONFIG_WARN_DAYS", default_value_t = 7)]
-    pub config_warn_days: u32,
     /// Warn when the 1-minute load exceeds factor × cpus
     #[arg(long, env = "REMNAWAVE_LOAD_WARN_FACTOR", default_value_t = 2.0)]
     pub load_warn_factor: f64,
@@ -176,6 +175,11 @@ pub struct Args {
     /// address outside its list warns
     #[arg(long, env = "REMNAWAVE_EXPECTED_EDGE", default_value = "")]
     pub expected_edge: String,
+    /// Inbounds that serve no channel of the monitoring user by design, such
+    /// as a private one: tags separated by commas. Each is named in an OK row
+    /// instead of a warning
+    #[arg(long, env = "REMNAWAVE_UNMONITORED_INBOUNDS", default_value = "")]
+    pub unmonitored_inbounds: String,
     /// Skip the download through each tunnel
     #[arg(long, env = "REMNAWAVE_NO_DOWNLOAD")]
     pub no_download: bool,
@@ -244,6 +248,7 @@ impl Config {
     pub fn from_args(args: Args) -> Result<Self> {
         let download_url = parse_download_url(&args)?;
         let download = download(&args, &download_url);
+        let judge = judge(&args, download_url)?;
         let telegram = match (
             non_empty(args.telegram_bot_token),
             non_empty(args.telegram_chat_id),
@@ -267,12 +272,6 @@ impl Config {
             os_version: args.device_os_version.clone(),
             model: args.device_model.clone(),
         });
-        let expected_youtube: ExpectedYoutube =
-            expectation(&args.expected_youtube, "REMNAWAVE_EXPECTED_YOUTUBE")?;
-        let expected_edge: ExpectedEdges =
-            expectation(&args.expected_edge, "REMNAWAVE_EXPECTED_EDGE")?;
-        let drop_ratio = DropRatio::try_from(args.usage_drop_ratio)
-            .context("REMNAWAVE_USAGE_DROP_RATIO")?;
         let ssh_private_key = non_empty(args.ssh_private_key);
         // An explicit key without a user means a bare CI runner: root is the
         // only sensible login. Neither set -> ssh's own config decides.
@@ -309,30 +308,7 @@ impl Config {
             xhttp_timeout: Duration::from_secs(6),
             service_timeout: Duration::from_secs(args.service_timeout_secs),
             usage_user_min_bytes: args.usage_user_min_bytes,
-            judge: Judge {
-                panel: PanelChecker {
-                    config_warn_days: args.config_warn_days,
-                    load_warn_factor: args.load_warn_factor,
-                    mem_free_warn_pct: args.mem_free_warn_pct,
-                },
-                geo: GeoChecker {
-                    reputation_warn_risk: args.reputation_warn_risk,
-                },
-                ssh: SshChecker {
-                    cert_warn_days: args.cert_warn_days,
-                    container: args.node_container,
-                    acme_dir: args.acme_dir,
-                },
-                usage: UsageChecker {
-                    drop_ratio,
-                    min_users: args.usage_min_users,
-                    min_bytes: args.usage_min_bytes,
-                },
-                cert_warn_days: args.cert_warn_days,
-                expected_youtube,
-                expected_edge,
-                download_url,
-            },
+            judge,
             no_ssh: args.no_ssh,
             no_channels: args.no_channels,
             no_geocheck: args.no_geocheck,
@@ -356,8 +332,44 @@ fn download(args: &Args, url: &reqwest::Url) -> Option<DownloadTarget> {
     })
 }
 
-/// The URL is checked even with `--no-download`, so a typo surfaces the run
-/// it is made in.
+/// The settings that decide a verdict, each refused with its variable named.
+fn judge(args: &Args, download_url: reqwest::Url) -> Result<Judge> {
+    let expected_youtube: ExpectedYoutube =
+        expectation(&args.expected_youtube, "REMNAWAVE_EXPECTED_YOUTUBE")?;
+    let expected_edge: ExpectedEdges =
+        expectation(&args.expected_edge, "REMNAWAVE_EXPECTED_EDGE")?;
+    let unmonitored: UnmonitoredInbounds = expectation(
+        &args.unmonitored_inbounds,
+        "REMNAWAVE_UNMONITORED_INBOUNDS",
+    )?;
+    let drop_ratio = DropRatio::try_from(args.usage_drop_ratio)
+        .context("REMNAWAVE_USAGE_DROP_RATIO")?;
+    Ok(Judge {
+        panel: PanelChecker {
+            load_warn_factor: args.load_warn_factor,
+            mem_free_warn_pct: args.mem_free_warn_pct,
+            unmonitored,
+        },
+        geo: GeoChecker {
+            reputation_warn_risk: args.reputation_warn_risk,
+        },
+        ssh: SshChecker {
+            cert_warn_days: args.cert_warn_days,
+            container: args.node_container.clone(),
+            acme_dir: args.acme_dir.clone(),
+        },
+        usage: UsageChecker {
+            drop_ratio,
+            min_users: args.usage_min_users,
+            min_bytes: args.usage_min_bytes,
+        },
+        cert_warn_days: args.cert_warn_days,
+        expected_youtube,
+        expected_edge,
+        download_url,
+    })
+}
+
 /// A list of expectations from one variable, refused with that variable
 /// named, so the message says what to fix.
 fn expectation<T>(text: &str, variable: &'static str) -> Result<T>
@@ -368,6 +380,8 @@ where
     text.parse::<T>().context(variable)
 }
 
+/// The URL is checked even with `--no-download`, so a typo surfaces the run
+/// it is made in.
 fn parse_download_url(args: &Args) -> Result<reqwest::Url> {
     reqwest::Url::parse(&args.download_url).with_context(|| {
         format!("REMNAWAVE_DOWNLOAD_URL is not a URL: {}", args.download_url)
@@ -479,6 +493,18 @@ mod tests {
         assert_eq!(
             format!("{err:#}"),
             "REMNAWAVE_EXPECTED_YOUTUBE: 'node-a=RUS': 'RUS' is not a two-letter country code"
+        );
+    }
+
+    #[test]
+    fn a_repeated_unmonitored_inbound_is_refused_by_name() {
+        let args = args(&["--unmonitored-inbounds", "in-a,in-a"]);
+
+        let err = Config::from_args(args).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "REMNAWAVE_UNMONITORED_INBOUNDS: inbound 'in-a' is listed more than once"
         );
     }
 

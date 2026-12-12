@@ -498,6 +498,7 @@ mod tests {
     /// rules — the shape of a plain exit node.
     fn exit_profile(uuid: &str, inbound_tag: &str, port: u16) -> Profile {
         Profile {
+            updated_at: None,
             uuid: uuid.into(),
             name: format!("profile-{uuid}"),
             config: json!({
@@ -518,6 +519,7 @@ mod tests {
         next_port: u16,
     ) -> Profile {
         Profile {
+            updated_at: None,
             uuid: uuid.into(),
             name: format!("profile-{uuid}"),
             config: json!({
@@ -735,6 +737,7 @@ mod tests {
     #[test]
     fn blackhole_is_an_explicit_failure() {
         let profile = Profile {
+            updated_at: None,
             uuid: "p".into(),
             name: "p".into(),
             config: json!({
@@ -759,6 +762,7 @@ mod tests {
     #[test]
     fn rule_pointing_at_a_missing_outbound_fails_loudly() {
         let profile = Profile {
+            updated_at: None,
             uuid: "p".into(),
             name: "p".into(),
             config: json!({
@@ -935,6 +939,7 @@ mod tests {
     #[test]
     fn rule_selecting_via_balancer_tag_is_unsupported() {
         let profile = Profile {
+            updated_at: None,
             uuid: "p".into(),
             name: "p".into(),
             config: json!({
@@ -963,6 +968,7 @@ mod tests {
     #[test]
     fn wireguard_outbound_is_an_opaque_terminal() {
         let profile = Profile {
+            updated_at: None,
             uuid: "p".into(),
             name: "p".into(),
             config: json!({
@@ -987,6 +993,7 @@ mod tests {
     #[test]
     fn vless_outbound_without_settings_has_no_destination() {
         let profile = Profile {
+            updated_at: None,
             uuid: "p".into(),
             name: "p".into(),
             config: json!({

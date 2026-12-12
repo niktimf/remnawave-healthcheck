@@ -1,10 +1,11 @@
 use super::commas;
 use crate::model::{
-    CheckResult, Node, PanelState, Reported, Severity, Snapshot, Unserved,
-    node_check,
+    CheckResult, Node, PanelState, Profile, Reported, Severity, Snapshot,
+    Unserved, node_check,
 };
 use crate::topology::Resolver;
-use std::collections::{BTreeMap, BTreeSet};
+use chrono::{DateTime, Utc};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What the panel itself thinks of each node. Costs no SSH and no tunnels.
 fn node_status(nodes: &[Node]) -> Vec<CheckResult> {
@@ -239,32 +240,6 @@ fn triple(version: &str) -> Option<(u64, u64, u64)> {
     }
 }
 
-/// Inbounds that run on a node and serve no channel of the monitoring user.
-/// The panel knows why in each case, and the reasons are not the same fault:
-/// a cascade's receiving end is unreachable by any client and belongs to no
-/// subscription by construction, while an inbound nothing at all leads to is a
-/// node listening on a port for nobody.
-fn monitoring_coverage(snapshot: &Snapshot) -> Vec<CheckResult> {
-    let covered: BTreeSet<&str> = snapshot
-        .channels
-        .iter()
-        .map(|c| c.inbound_tag.as_str())
-        .collect();
-    let resolver = Resolver::new(snapshot);
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-
-    snapshot
-        .nodes
-        .iter()
-        .filter(|n| n.is_enabled())
-        .flat_map(|node| node.inbound_tags.iter().map(move |tag| (node, tag)))
-        .filter(|(_, tag)| {
-            !covered.contains(tag.as_str()) && seen.insert(tag.as_str())
-        })
-        .filter_map(|(node, tag)| uncovered(snapshot, resolver, node, tag))
-        .collect()
-}
-
 /// Why one inbound serves no channel here, when that is worth reporting.
 fn uncovered(
     snapshot: &Snapshot,
@@ -353,15 +328,54 @@ fn remnanode_version_drift(nodes: &[Node]) -> CheckResult {
     })
 }
 
+/// A tag given twice in the list of unmonitored inbounds: a sign the list
+/// was edited by hand and another tag was meant.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("inbound '{0}' is listed more than once")]
+pub struct RepeatedInbound(String);
+
+/// Inbounds the operator expects to serve no channel of the monitoring user,
+/// such as a private one reached by a config handed out outside the panel.
+/// Written as tags separated by commas; empty lists none. Tags compare as
+/// Xray does, case and all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnmonitoredInbounds(BTreeSet<String>);
+
+impl UnmonitoredInbounds {
+    fn contains(&self, tag: &str) -> bool {
+        self.0.contains(tag)
+    }
+}
+
+impl std::str::FromStr for UnmonitoredInbounds {
+    type Err = RepeatedInbound;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let tags = text
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .try_fold(BTreeSet::new(), |mut tags, tag| {
+                if !tags.insert(tag.to_string()) {
+                    return Err(RepeatedInbound(tag.to_string()));
+                }
+                Ok(tags)
+            })?;
+        Ok(Self(tags))
+    }
+}
+
 /// Reads what the panel API said and turns it into verdicts. Carries the
 /// judgement calls the operator gets to make, so they stop travelling as an
 /// argument through every check.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PanelChecker {
-    pub config_warn_days: u32,
     /// WARN when the 1-minute load exceeds `factor × cpus`.
     pub load_warn_factor: f64,
     pub mem_free_warn_pct: u8,
+    /// Inbounds without a channel by design: named in an OK row instead of
+    /// a warning.
+    pub unmonitored: UnmonitoredInbounds,
 }
 
 const DAY_SECS: u64 = 86_400;
@@ -386,40 +400,93 @@ fn users_online(nodes: &[Node]) -> Vec<CheckResult> {
         .collect()
 }
 
-impl PanelChecker {
-    /// A config push restarts xray, so xray's uptime is the age of the
-    /// applied config.
-    fn config_age(self, nodes: &[Node]) -> Vec<CheckResult> {
-        nodes
-            .iter()
-            .filter(|n| n.is_active())
-            .map(|n| {
-                let name = node_check(&n.name, "config age");
-                let days = n.xray_uptime_secs / DAY_SECS;
-                if n.xray_uptime_secs == 0 {
-                    CheckResult::fail(
-                        name,
-                        "xray uptime is 0 on a connected node: the core did not start",
-                    )
-                } else if days > u64::from(self.config_warn_days) {
-                    CheckResult::warn(
-                        name,
-                        format!("{days}d since the last config push"),
-                    )
-                } else {
-                    CheckResult::ok(
-                        name,
-                        format!("{days}d since the last config push"),
-                    )
-                }
-            })
-            .collect()
-    }
+/// Whether each active node runs its profile as the panel now stores it.
+fn profiles_applied(
+    snapshot: &Snapshot,
+    now: DateTime<Utc>,
+) -> Vec<CheckResult> {
+    snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.is_active())
+        .map(|n| profile_applied(n, &snapshot.profiles, now))
+        .collect()
+}
 
+/// Saving a profile with a new config makes the panel push it to every node
+/// on the profile, and a node whose config changed restarts xray. A profile
+/// saved after xray last started is therefore a push the node did not apply:
+/// it keeps the previous config until it is restarted, and the panel shows
+/// it as connected all the while. A save that changed nothing this node runs
+/// (another node's inbound, only the name) leaves xray running as well, so
+/// this warns rather than fails.
+fn profile_applied(
+    node: &Node,
+    profiles: &HashMap<String, Profile>,
+    now: DateTime<Utc>,
+) -> CheckResult {
+    // Allowance for the runner's clock against the panel's, and for the
+    // uptime the panel relays being one poll old.
+    const SLACK_SECS: i64 = 60;
+    let name = node_check(&node.name, "profile applied");
+    if node.xray_uptime_secs == 0 {
+        return CheckResult::fail(
+            name,
+            "xray uptime is 0 on a connected node: the core did not start",
+        );
+    }
+    let up = span(node.xray_uptime_secs);
+    let Some(uuid) = node.profile_uuid.as_deref() else {
+        return CheckResult::warn(
+            name,
+            format!("xray up {up}; the panel names no profile for this node"),
+        );
+    };
+    let Some(profile) = profiles.get(uuid) else {
+        return CheckResult::warn(
+            name,
+            format!(
+                "xray up {up}; profile {uuid} of this node is not among the panel's profiles"
+            ),
+        );
+    };
+    let Some(saved) = profile.updated_at else {
+        return CheckResult::warn(
+            name,
+            format!(
+                "xray up {up}; the panel does not say when profile '{}' was saved",
+                profile.name
+            ),
+        );
+    };
+    let since_saved = (now - saved).num_seconds();
+    let ago = span(since_saved.max(0).unsigned_abs());
+    let restarted_since = i128::from(node.xray_uptime_secs)
+        <= i128::from(since_saved) + i128::from(SLACK_SECS);
+    if restarted_since {
+        CheckResult::ok(
+            name,
+            format!(
+                "xray up {up}, restarted after profile '{}' was saved {ago} ago",
+                profile.name
+            ),
+        )
+    } else {
+        CheckResult::warn(
+            name,
+            format!(
+                "profile '{}' was saved {ago} ago and xray has run {up} without a restart: if the change reached this node's config, the node still runs the previous one, and restarting the node makes it pull the profile again",
+                profile.name
+            ),
+        )
+    }
+}
+
+impl PanelChecker {
     /// Load and memory as the agent reports them. Nodes without `system`
     /// are skipped.
     #[allow(clippy::cast_precision_loss)]
-    fn host(self, nodes: &[Node]) -> Vec<CheckResult> {
+    fn host(&self, nodes: &[Node]) -> Vec<CheckResult> {
         nodes
             .iter()
             .filter(|n| n.is_active())
@@ -461,33 +528,104 @@ impl PanelChecker {
             .collect()
     }
 
-    /// Every panel-derived check, in report order.
-    pub fn all(self, snapshot: &Snapshot) -> Vec<CheckResult> {
+    /// Inbounds that run on a node and serve no channel of the monitoring
+    /// user. The panel knows why in each case, and the reasons are not the
+    /// same fault: a cascade's receiving end is unreachable by any client and
+    /// belongs to no subscription by construction, while an inbound nothing
+    /// at all leads to is a node listening on a port for nobody.
+    fn monitoring_coverage(&self, snapshot: &Snapshot) -> Vec<CheckResult> {
+        let covered: BTreeSet<&str> = snapshot
+            .channels
+            .iter()
+            .map(|c| c.inbound_tag.as_str())
+            .collect();
+        let resolver = Resolver::new(snapshot);
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+
+        snapshot
+            .nodes
+            .iter()
+            .filter(|n| n.is_enabled())
+            .flat_map(|node| {
+                node.inbound_tags.iter().map(move |tag| (node, tag))
+            })
+            .filter(|(_, tag)| {
+                !covered.contains(tag.as_str()) && seen.insert(tag.as_str())
+            })
+            .filter_map(|(node, tag)| {
+                let warning = uncovered(snapshot, resolver, node, tag)?;
+                Some(self.unless_unmonitored(warning, node, tag))
+            })
+            .collect()
+    }
+
+    /// The warning about an inbound without a channel, or an OK row naming it
+    /// when the operator listed it as unmonitored.
+    fn unless_unmonitored(
+        &self,
+        warning: CheckResult,
+        node: &Node,
+        tag: &str,
+    ) -> CheckResult {
+        if !self.unmonitored.contains(tag) {
+            return warning;
+        }
+        CheckResult::ok(
+            warning.name,
+            format!(
+                "inbound '{tag}' on node '{}' serves no channel here and is listed as unmonitored",
+                node.name
+            ),
+        )
+    }
+
+    /// Every panel-derived check, in report order. `now` is when the panel
+    /// was read, against which xray's uptime is placed in time.
+    pub fn all(
+        &self,
+        snapshot: &Snapshot,
+        now: DateTime<Utc>,
+    ) -> Vec<CheckResult> {
         let nodes = &snapshot.nodes;
         node_status(nodes)
             .into_iter()
             .chain(users_online(nodes))
-            .chain(self.config_age(nodes))
+            .chain(profiles_applied(snapshot, now))
             .chain(self.host(nodes))
             .chain([
                 xray_version_drift(nodes),
                 remnanode_version_drift(nodes),
                 subscription_coverage(snapshot),
             ])
-            .chain(monitoring_coverage(snapshot))
+            .chain(self.monitoring_coverage(snapshot))
             .collect()
+    }
+}
+
+/// A span of seconds as the report states it: whole days, else hours, else
+/// minutes.
+fn span(secs: u64) -> String {
+    const HOUR_SECS: u64 = 3_600;
+    const MINUTE_SECS: u64 = 60;
+    if secs >= DAY_SECS {
+        format!("{}d", secs / DAY_SECS)
+    } else if secs >= HOUR_SECS {
+        format!("{}h", secs / HOUR_SECS)
+    } else {
+        format!("{}m", secs / MINUTE_SECS)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        Channel, HostStats, Profile, Served, Unserved, UnservedHost,
-    };
+    use crate::model::{Channel, HostStats, Served, Unserved, UnservedHost};
+    use chrono::{TimeDelta, TimeZone};
     use rstest::rstest;
     use serde_json::json;
-    use std::collections::HashMap;
+
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 24 * HOUR;
 
     fn node(
         name: &str,
@@ -542,9 +680,43 @@ mod tests {
 
     fn checker() -> PanelChecker {
         PanelChecker {
-            config_warn_days: 7,
             load_warn_factor: 2.0,
             mem_free_warn_pct: 10,
+            unmonitored: UnmonitoredInbounds::default(),
+        }
+    }
+
+    /// When the panel was read in these tests.
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 12, 7, 0, 0).unwrap()
+    }
+
+    fn row<'a>(results: &'a [CheckResult], name: &str) -> &'a CheckResult {
+        results
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no row {name} in {results:?}"))
+    }
+
+    /// One active node on profile `main`, its xray up for `up` seconds and
+    /// the profile saved `saved_ago` seconds before the panel was read.
+    fn on_profile(up: u64, saved_ago: Option<u64>) -> Snapshot {
+        let mut node = active("alpha");
+        node.profile_uuid = Some("p".into());
+        node.xray_uptime_secs = up;
+        let saved = saved_ago.map(|secs| {
+            now() - TimeDelta::seconds(i64::try_from(secs).unwrap())
+        });
+        let profile = Profile {
+            uuid: "p".into(),
+            name: "main".into(),
+            config: json!({}),
+            updated_at: saved,
+        };
+        Snapshot {
+            nodes: vec![node],
+            profiles: HashMap::from([("p".to_string(), profile)]),
+            ..Default::default()
         }
     }
 
@@ -706,7 +878,7 @@ mod tests {
             &["ch-in-a"],
         );
 
-        let results = monitoring_coverage(&snapshot);
+        let results = checker().monitoring_coverage(&snapshot);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "inbound in-lonely monitored");
@@ -818,7 +990,7 @@ mod tests {
             why: Unserved::Disabled,
         }];
 
-        let results = monitoring_coverage(&snapshot);
+        let results = checker().monitoring_coverage(&snapshot);
 
         assert_eq!(results.len(), 1);
         assert!(
@@ -846,6 +1018,7 @@ mod tests {
             (
                 "p".to_string(),
                 Profile {
+                    updated_at: None,
                     uuid: "p".into(),
                     name: "gateway".into(),
                     config: json!({
@@ -858,6 +1031,7 @@ mod tests {
             (
                 "p-exit".to_string(),
                 Profile {
+                    updated_at: None,
                     uuid: "p-exit".into(),
                     name: "exit".into(),
                     config: json!({
@@ -868,7 +1042,7 @@ mod tests {
             ),
         ]);
 
-        let results = monitoring_coverage(&snapshot);
+        let results = checker().monitoring_coverage(&snapshot);
 
         assert!(results.is_empty(), "{results:?}");
     }
@@ -889,7 +1063,7 @@ mod tests {
             why: Unserved::ExcludedFromType,
         }];
 
-        let results = monitoring_coverage(&snapshot);
+        let results = checker().monitoring_coverage(&snapshot);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].severity, Severity::Warn);
@@ -908,7 +1082,7 @@ mod tests {
             &[],
         );
 
-        let results = monitoring_coverage(&snapshot);
+        let results = checker().monitoring_coverage(&snapshot);
 
         assert_eq!(results, Vec::<CheckResult>::new());
     }
@@ -983,22 +1157,105 @@ mod tests {
         }
     }
 
+    /// A month without a profile change is no fault: only a save the node
+    /// did not restart for is.
     #[rstest]
-    #[case::core_never_started(0, Severity::Fail)]
-    #[case::fresh(3 * 86_400, Severity::Ok)]
-    #[case::stale(9 * 86_400, Severity::Warn)]
-    fn config_age_reads_xray_uptime(
-        #[case] uptime: u64,
+    #[case::restarted_after_the_save(3 * DAY, Some(30 * DAY), Severity::Ok)]
+    #[case::saved_after_the_start(5 * DAY, Some(2 * HOUR), Severity::Warn)]
+    #[case::started_within_the_clock_slack(HOUR + 30, Some(HOUR), Severity::Ok)]
+    #[case::started_past_the_clock_slack(HOUR + 90, Some(HOUR), Severity::Warn)]
+    #[case::core_never_started(0, Some(DAY), Severity::Fail)]
+    #[case::save_time_not_reported(3 * DAY, None, Severity::Warn)]
+    fn a_profile_saved_after_xray_started_warns(
+        #[case] up: u64,
+        #[case] saved_ago: Option<u64>,
         #[case] expected: Severity,
     ) {
-        let mut node = active("alpha");
-        node.xray_uptime_secs = uptime;
+        let snapshot = on_profile(up, saved_ago);
         let sut = checker();
 
-        let results = sut.config_age(&[node]);
+        let results = sut.all(&snapshot, now());
 
-        assert_eq!(results[0].name, "node alpha / config age");
-        assert_eq!(results[0].severity, expected, "{}", results[0].detail);
+        let result = row(&results, "node alpha / profile applied");
+        assert_eq!(result.severity, expected, "{}", result.detail);
+    }
+
+    #[test]
+    fn a_missed_save_names_the_profile_and_the_restart() {
+        let snapshot = on_profile(5 * DAY, Some(2 * HOUR));
+        let sut = checker();
+
+        let results = sut.all(&snapshot, now());
+
+        assert_eq!(
+            row(&results, "node alpha / profile applied").detail,
+            "profile 'main' was saved 2h ago and xray has run 5d without a restart: if the change reached this node's config, the node still runs the previous one, and restarting the node makes it pull the profile again"
+        );
+    }
+
+    #[test]
+    fn a_node_on_a_profile_the_panel_did_not_list_warns() {
+        let mut snapshot = on_profile(3 * DAY, Some(30 * DAY));
+        snapshot.nodes[0].profile_uuid = Some("gone".into());
+        let sut = checker();
+
+        let results = sut.all(&snapshot, now());
+
+        let result = row(&results, "node alpha / profile applied");
+        assert_eq!(result.severity, Severity::Warn);
+        assert_eq!(
+            result.detail,
+            "xray up 3d; profile gone of this node is not among the panel's profiles"
+        );
+    }
+
+    #[test]
+    fn an_inbound_listed_as_unmonitored_is_named_in_an_ok_row() {
+        let snapshot = snap(
+            vec![node(
+                "alpha",
+                false,
+                true,
+                "26.6.27",
+                &["in-a", "in-private"],
+            )],
+            &["in-a"],
+            &["ch-in-a"],
+        );
+        let sut = PanelChecker {
+            unmonitored: "in-private".parse().unwrap(),
+            ..checker()
+        };
+
+        let results = sut.all(&snapshot, now());
+
+        let result = row(&results, "inbound in-private monitored");
+        assert_eq!(result.severity, Severity::Ok);
+        assert_eq!(
+            result.detail,
+            "inbound 'in-private' on node 'alpha' serves no channel here and is listed as unmonitored"
+        );
+    }
+
+    #[rstest]
+    #[case::nothing("", &[])]
+    #[case::spaces_and_a_trailing_comma(" in-a , in-b ,", &["in-a", "in-b"])]
+    fn unmonitored_inbounds_are_tags_separated_by_commas(
+        #[case] text: &str,
+        #[case] tags: &[&str],
+    ) {
+        let parsed = text.parse::<UnmonitoredInbounds>();
+
+        let expected =
+            UnmonitoredInbounds(tags.iter().map(ToString::to_string).collect());
+        assert_eq!(parsed, Ok(expected));
+    }
+
+    #[test]
+    fn an_inbound_listed_twice_is_refused() {
+        let parsed = "in-a, in-b, in-a".parse::<UnmonitoredInbounds>();
+
+        assert_eq!(parsed, Err(RepeatedInbound("in-a".into())));
     }
 
     #[rstest]
@@ -1043,7 +1300,7 @@ mod tests {
         let snapshot = snap(vec![active("alpha")], &["in-a"], &["ch-in-a"]);
         let sut = checker();
 
-        let results = sut.all(&snapshot);
+        let results = sut.all(&snapshot, now());
 
         let names: Vec<String> = results.into_iter().map(|r| r.name).collect();
         assert_eq!(
@@ -1051,7 +1308,7 @@ mod tests {
             vec![
                 "node alpha / panel status",
                 "node alpha / users online",
-                "node alpha / config age",
+                "node alpha / profile applied",
                 "xray version drift",
                 "remnanode version drift",
                 "subscription coverage",

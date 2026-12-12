@@ -2,6 +2,7 @@
 
 use crate::config::{Args, Config};
 use crate::judge::Judge;
+use chrono::DateTime;
 use clap::Parser;
 use remnawave_healthcheck_core::model::{
     Channel, CheckResult, Endpoint, Node, Profile, Reported, Served, Snapshot,
@@ -69,6 +70,8 @@ pub(crate) fn snapshot() -> Snapshot {
         ..Default::default()
     };
     let profile = Profile {
+        // Long before xray started: the node runs the profile as saved.
+        updated_at: Some(DateTime::UNIX_EPOCH),
         uuid: "p".into(),
         name: "p".into(),
         config: json!({"inbounds": [{"tag": "in", "port": 443}], "outbounds": [{"tag": "direct", "protocol": "freedom"}]}),

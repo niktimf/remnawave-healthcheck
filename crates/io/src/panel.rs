@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use backon::{ExponentialBuilder, Retryable};
+use chrono::{DateTime, Utc};
 use remnawave_healthcheck_core::model::{
     Channel, Endpoint, HTTPS_PORT, HostStats, Node, Placement, Profile,
     Reported, Served, Snapshot, Unserved, UnservedHost, XhttpPlacements,
@@ -438,12 +439,15 @@ struct ProfilesDto {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProfileDto {
     uuid: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
     config: Value,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
 }
 
 /// `/api/system/metadata`: the panel's version, build and commit. Only the
@@ -872,6 +876,7 @@ fn build_snapshot(
                         uuid: p.uuid,
                         name: p.name,
                         config: p.config,
+                        updated_at: p.updated_at,
                     },
                 )
             })
@@ -969,7 +974,7 @@ mod tests {
             .mount(server)
             .await;
         Mock::given(method("GET")).and(path("/api/config-profiles"))
-            .respond_with(envelope(&json!({"configProfiles": [{"uuid": "p-1", "name": "main", "config": {"outbounds": [{"tag": "direct", "protocol": "freedom"}]}}]})))
+            .respond_with(envelope(&json!({"configProfiles": [{"uuid": "p-1", "name": "main", "updatedAt": "2026-01-02T03:04:05.678Z", "config": {"outbounds": [{"tag": "direct", "protocol": "freedom"}]}}]})))
             .mount(server).await;
         Mock::given(method("GET"))
             .and(path("/api/subscriptions/by-short-uuid/abc123/raw"))
@@ -1032,7 +1037,10 @@ mod tests {
         );
         assert_eq!(channel.served.outbound().unwrap()["protocol"], "vless");
         assert_eq!(snapshot.served_remarks, vec!["alpha direct".to_string()]);
-        assert!(snapshot.profiles.contains_key("p-1"));
+        assert_eq!(
+            snapshot.profiles["p-1"].updated_at.map(|t| t.to_rfc3339()),
+            Some("2026-01-02T03:04:05.678+00:00".to_string())
+        );
         assert!(!snapshot.hwid_stub);
         assert_eq!(
             snapshot.sub.as_ref().map(|e| e.host.as_str()),

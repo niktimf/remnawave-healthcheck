@@ -30,12 +30,23 @@ do its job (bad configuration, unreadable panel, undelivered Telegram message).
   a patch is named and nothing more. This is the only request that leaves for anything but the panel
   and its nodes; a GitHub that rate-limits or does not answer is a version that could not be read,
   never a panel declared out of date. `--no-upstream` skips it.
-- **From the panel API** — node status with the panel's own reason, users online, config age
-  (`xrayUptime`), host load and memory, Xray and remnanode version drift across nodes, subscription
-  coverage (the rendered subscription serves exactly the channels the panel resolved), and inbounds serving
-  no channel of the monitoring user — a host kept out of this subscription type and a host switched off in the
-  panel are each named as such, an inbound no host and no cascade leads to is reported as the configuration
-  error it is, and the receiving end of a cascade, which no client ever dials, is passed over.
+- **From the panel API** — node status with the panel's own reason, users
+  online, whether each node runs its profile as saved, host load and
+  memory, Xray and remnanode version drift across nodes, subscription
+  coverage (the rendered subscription serves exactly the channels the panel
+  resolved), and inbounds serving no channel of the monitoring user — a host
+  kept out of this subscription type and a host switched off in the panel
+  are each named as such, an inbound no host and no cascade leads to is
+  reported as the configuration error it is, and the receiving end of a
+  cascade, which no client ever dials, is passed over.
+  `REMNAWAVE_UNMONITORED_INBOUNDS` (`in-a,in-b`) lists inbounds that serve
+  no channel here by design, such as a private one; each is then an OK row.
+  A profile saved after the node's Xray last started (`updatedAt` against
+  `xrayUptime`) warns: the push did not reach the node, which keeps the
+  previous config until it is restarted. A save that changed nothing the
+  node runs (another node's inbound on a shared profile, only the name)
+  warns the same way, since the panel does not say which nodes a save
+  changed.
 - **From geocheck** (a job the panel runs on each node) — the node's real egress address and ASN,
   which country the world sees it in versus what the panel says, IP reputation, connectivity to
   external services, geocheck's own findings, and how directly the node reaches the internet.
