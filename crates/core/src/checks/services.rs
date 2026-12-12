@@ -12,7 +12,7 @@
 
 use super::channel::{Precheck, precheck};
 use super::commas;
-use super::youtube::{Country, CountryCode};
+use super::youtube::{self, Country, CountryCode};
 use crate::model::{Channel, CheckResult, Node, Snapshot, node_check};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -77,7 +77,7 @@ pub enum Unread {
     /// A page without the region the service embeds in it (Gemini, the
     /// YouTube home page).
     NoRegion,
-    /// A service that answers with a redirect did not.
+    /// A service that answers with a redirect or the page did neither.
     NoRedirect,
     /// A redirect to neither the refusal nor the sign-in.
     UnexpectedRedirect,
@@ -196,8 +196,10 @@ impl Service {
             // notebooklm.google.com answered with a 301 to this host on
             // 2026-10-02; the verdict is in the redirect that follows.
             Self::NotebookLm => ("https://notebook.google.com/", BROWSER),
+            // The consent interstitial stands in front of this page too for
+            // an address YouTube places in the EU.
             Self::YoutubePremium => {
-                ("https://www.youtube.com/premium", BROWSER)
+                ("https://www.youtube.com/premium", youtube::HEADERS)
             }
             Self::ChatGpt => (
                 "https://api.openai.com/compliance/cookie_requirements",
@@ -233,7 +235,7 @@ impl Service {
             Self::OpenAiApi => api(answer, OPENAI_REFUSAL),
             Self::Claude => claude(answer, self.request().url),
             Self::AnthropicApi => api(answer, ANTHROPIC_REFUSAL),
-            Self::Copilot => web(answer, COPILOT_REFUSAL),
+            Self::Copilot => copilot(answer, self.request().url),
             Self::Grok => web(answer, XAI_REFUSAL),
             Self::XaiApi => api(answer, XAI_REFUSAL),
         }
@@ -354,11 +356,16 @@ fn strip_number(text: &str) -> Option<&str> {
     rest.strip_suffix(',')
 }
 
-/// NotebookLM answers with a redirect either way: to itself with
-/// `location=unsupported`, or to Google's sign-in.
+/// NotebookLM sends a closed region to itself with `location=unsupported`.
+/// An open one was sent to Google's sign-in until late 2026; from a Dutch
+/// address on 2026-12-12 it got the page itself.
 fn notebooklm(answer: Answer<'_>, asked: &str) -> Access {
     let Some(target) = redirect(answer, asked) else {
-        return answer.unrecognized(Unread::NoRedirect);
+        return if answer.serves_page() {
+            Access::Available
+        } else {
+            answer.unrecognized(Unread::NoRedirect)
+        };
     };
     if target
         .query_pairs()
@@ -373,6 +380,25 @@ fn notebooklm(answer: Answer<'_>, asked: &str) -> Access {
         Access::Available
     } else {
         Access::Unrecognized(Unread::UnexpectedRedirect)
+    }
+}
+
+/// copilot.microsoft.com refuses a closed region with Cloudflare's 1009 page.
+/// An open one got the page until late 2026 and on 2026-12-12 got a 301 to
+/// copilot.com, where the site moved. copilot.com serves its sign-in to a
+/// Russian address as well, so only the old host's answer tells the regions
+/// apart, and it is the one asked.
+fn copilot(answer: Answer<'_>, asked: &str) -> Access {
+    const NEW_HOME: &str = "copilot.com";
+    if answer.refuses(COPILOT_REFUSAL) {
+        return Access::Blocked { region: None };
+    }
+    let moved = redirect(answer, asked)
+        .is_some_and(|target| target.host_str() == Some(NEW_HOME));
+    if moved || answer.serves_page() {
+        Access::Available
+    } else {
+        answer.unrecognized(Unread::NoMarker)
     }
 }
 
@@ -778,6 +804,11 @@ mod tests {
         response(200, None, "<html>Copilot</html>"),
         Access::Available
     )]
+    #[case::copilot_moved(
+        Service::Copilot,
+        response(301, Some("https://copilot.com/"), "301 Moved Permanently"),
+        Access::Available
+    )]
     #[case::grok_ru(
         Service::Grok,
         response(403, None, "This service is not available in your region"),
@@ -819,6 +850,11 @@ mod tests {
             Some("https://accounts.google.com/v3/signin/identifier"),
             ""
         ),
+        Access::Available
+    )]
+    #[case::notebooklm_page(
+        Service::NotebookLm,
+        response(200, None, "<title>Gemini Notebook</title>"),
         Access::Available
     )]
     fn each_service_reads_its_own_answer(
@@ -893,6 +929,24 @@ mod tests {
         let access = Service::YoutubePremium.classify(&answer);
 
         assert_eq!(access, blocked());
+    }
+
+    /// Only the move to copilot.com counts: a redirect elsewhere says
+    /// nothing about the region.
+    #[test]
+    fn a_copilot_redirect_off_its_new_home_is_unrecognized() {
+        let answer = response(301, Some("https://example.com/"), "");
+
+        let access = Service::Copilot.classify(&answer);
+
+        assert_eq!(access, Access::Unrecognized(Unread::Status(301)));
+    }
+
+    #[test]
+    fn premium_is_asked_with_the_consent_declined() {
+        let headers = Service::YoutubePremium.request().headers;
+
+        assert!(headers.contains(&("cookie", "SOCS=CAI")));
     }
 
     /// Only claude.ai's own sign-in counts: a redirect elsewhere says
@@ -1002,6 +1056,7 @@ mod tests {
     /// Two exits, `de` and `ru`; `de` is reached by two channels.
     fn snapshot() -> Snapshot {
         let profile = Profile {
+            updated_at: None,
             uuid: "p".into(),
             name: "p".into(),
             config: json!({

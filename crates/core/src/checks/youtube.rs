@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// interstitial YouTube puts in front of the page for addresses it places in
 /// the EU. Without it such an exit answers with a 302 to the consent page,
 /// which carries no country.
-const HEADERS: &[(&str, &str)] = &[
+pub(super) const HEADERS: &[(&str, &str)] = &[
     ("user-agent", CHROME_UA),
     ("accept-language", ACCEPT_LANGUAGE),
     ("cookie", "SOCS=CAI"),
