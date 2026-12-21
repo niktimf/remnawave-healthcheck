@@ -2,8 +2,12 @@
 //! Nothing is parsed here; `core::checks::ssh` judges the text.
 
 use openssh::{KnownHosts, Session, SessionBuilder, Stdio};
+use remnawave_healthcheck_core::checks::dns::{
+    DnsFacts, DnsPlan, MARK, TCP, UDP, XrayProbe,
+};
 use remnawave_healthcheck_core::checks::ssh::{PORT80_CLOSED, PORT80_OPEN};
 use remnawave_healthcheck_core::model::{HostFacts, SshOutcome};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -49,6 +53,7 @@ impl SshRunner {
         &self,
         address: &str,
         domain: Option<&str>,
+        plan: DnsPlan,
     ) -> SshOutcome {
         let session = match self.connect(address).await {
             Ok(s) => s,
@@ -56,11 +61,14 @@ impl SshRunner {
         };
         let cmds = Commands::new(&self.config.acme_dir, domain);
         let t = self.config.command_timeout;
-        let (docker_ps, unhealthy, listening, renewal) = tokio::join!(
+        let dns = DnsCommands::new(&plan, t);
+        let (docker_ps, unhealthy, listening, renewal, cascades, xray) = tokio::join!(
             run(&session, address, &cmds.docker_ps, t),
             run(&session, address, &cmds.unhealthy, t),
             run(&session, address, &cmds.listening, t),
             run(&session, address, &cmds.renewal, t),
+            run_planned(&session, address, dns.cascades.as_deref(), t),
+            run_planned(&session, address, dns.xray.as_deref(), t),
         );
         let cert = match &cmds.cert {
             Some(c) => Some(run(&session, address, c, t).await),
@@ -72,6 +80,11 @@ impl SshRunner {
             listening,
             cert,
             renewal,
+            dns: DnsFacts {
+                plan,
+                cascades,
+                xray,
+            },
         })
     }
 
@@ -164,6 +177,116 @@ impl Commands {
     }
 }
 
+/// The two DNS commands of a node's plan; `None` where the plan asks
+/// nothing. The query command is the one place a shell is nested: `/dev/udp`
+/// and `/dev/tcp` are bash's, and `timeout` has to cover the connect too. The
+/// nested script holds only an address and `\xHH` escapes made here, never
+/// configured text, so its one extra quoting level has nothing to undo.
+pub(crate) struct DnsCommands {
+    pub cascades: Option<String>,
+    pub xray: Option<String>,
+}
+
+impl DnsCommands {
+    /// The longest one reply is waited for, before the command's budget is
+    /// shared out among its queries.
+    const REPLY_WAIT: Duration = Duration::from_secs(3);
+
+    pub(crate) fn new(plan: &DnsPlan, budget: Duration) -> Self {
+        let cascades = (!plan.cascades.is_empty()).then(|| {
+            plan.cascades
+                .iter()
+                .enumerate()
+                .map(|(index, cascade)| {
+                    let host = quote(&cascade.host);
+                    format!("echo '{MARK}{index}'; getent ahosts {host}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        let xray = (!plan.xray.is_empty()).then(|| Self::queries(plan, budget));
+        Self { cascades, xray }
+    }
+
+    /// Every probe over UDP and then over TCP, one query at a time. Each
+    /// waits its share of the budget at most, with one share kept back, so
+    /// a node where every server is silent still finishes inside it.
+    fn queries(plan: &DnsPlan, budget: Duration) -> String {
+        let shares = u32::try_from(plan.xray.len() * 2 + 1).unwrap_or(u32::MAX);
+        let wait = Self::REPLY_WAIT.min(budget / shares).as_secs_f64();
+        plan.xray
+            .iter()
+            .enumerate()
+            .flat_map(|(index, probe)| {
+                [
+                    Self::query(
+                        &format!("{index} {UDP}"),
+                        wait,
+                        &Self::udp(probe),
+                    ),
+                    Self::query(
+                        &format!("{index} {TCP}"),
+                        wait,
+                        &Self::tcp(probe),
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn query(key: &str, wait: f64, script: &str) -> String {
+        let script = quote(script);
+        format!(
+            "echo '{MARK}{key}'; timeout {wait:.3} bash -c {script} 2>/dev/null \
+             | od -An -v -tx1"
+        )
+    }
+
+    /// One datagram out, the first datagram back.
+    fn udp(probe: &XrayProbe) -> String {
+        let (ip, port) = (probe.server.ip(), probe.server.port());
+        let payload = Self::escaped(&probe.udp_payload());
+        format!(
+            "exec 3<>/dev/udp/{ip}/{port} && printf '{payload}' >&3 \
+             && dd bs=65535 count=1 <&3"
+        )
+    }
+
+    /// The framed query out; back, the two length bytes are read and
+    /// dropped, then exactly that many bytes, so the command ends with the
+    /// reply instead of waiting for the server to close.
+    fn tcp(probe: &XrayProbe) -> String {
+        let (ip, port) = (probe.server.ip(), probe.server.port());
+        let payload = Self::escaped(&probe.tcp_payload());
+        format!(
+            "exec 3<>/dev/tcp/{ip}/{port} && printf '{payload}' >&3 \
+             && set -- $(dd bs=1 count=2 <&3 | od -An -tu1) \
+             && dd bs=1 count=$(($1 * 256 + $2)) <&3"
+        )
+    }
+
+    fn escaped(bytes: &[u8]) -> String {
+        bytes.iter().fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "\\x{byte:02x}");
+            text
+        })
+    }
+}
+
+/// A command the DNS plan may leave out: no command, no channel, no output.
+async fn run_planned(
+    session: &Session,
+    address: &str,
+    command: Option<&str>,
+    timeout: Duration,
+) -> String {
+    match command {
+        Some(command) => run(session, address, command, timeout).await,
+        None => String::new(),
+    }
+}
+
 /// Run one command as a channel of the session; the output, or the reason
 /// there is none, as text for the checks.
 async fn run(
@@ -217,6 +340,75 @@ mod tests {
 
     const ACME_WITH_SPACE: &str = "/home/deploy/my acme";
     const KEY: &str = "-----BEGIN KEY-----\nabc\n-----END KEY-----";
+
+    fn dns_plan(host: &str) -> DnsPlan {
+        DnsPlan {
+            cascades: vec![
+                remnawave_healthcheck_core::checks::dns::CascadeName {
+                    host: host.into(),
+                    tags: vec!["TO_EXIT".into()],
+                },
+            ],
+            xray: vec![XrayProbe {
+                server: "77.88.8.8:53".parse().unwrap(),
+                name: "youtube.com".parse().unwrap(),
+            }],
+        }
+    }
+
+    #[test]
+    fn an_empty_dns_plan_runs_no_dns_command() {
+        let sut =
+            DnsCommands::new(&DnsPlan::default(), Duration::from_secs(30));
+
+        assert!(sut.cascades.is_none() && sut.xray.is_none());
+    }
+
+    #[test]
+    fn a_cascade_host_reaches_getent_as_one_word_after_its_mark() {
+        let sut = DnsCommands::new(&dns_plan("a b'c"), Duration::from_secs(30));
+
+        let command = sut.cascades.unwrap();
+        let (mark, lookup) = command.split_once("; ").unwrap();
+        assert_eq!(mark, format!("echo '{MARK}0'"));
+        assert_eq!(
+            shlex::split(lookup).unwrap(),
+            ["getent", "ahosts", "a b'c"]
+        );
+    }
+
+    #[test]
+    fn each_query_runs_under_timeout_with_the_payload_escaped() {
+        let plan = dns_plan("app.example.net");
+
+        let sut = DnsCommands::new(&plan, Duration::from_secs(30));
+
+        let command = sut.xray.unwrap();
+        let first_byte = format!("\\x{:02x}", plan.xray[0].udp_payload()[0]);
+        assert!(
+            command.contains(&format!("echo '{MARK}0 {UDP}'")),
+            "{command}"
+        );
+        assert!(
+            command.contains(&format!("echo '{MARK}0 {TCP}'")),
+            "{command}"
+        );
+        assert!(command.contains("timeout 3.000 bash -c"), "{command}");
+        assert!(command.contains("/dev/udp/77.88.8.8/53"), "{command}");
+        assert!(command.contains("/dev/tcp/77.88.8.8/53"), "{command}");
+        assert!(command.contains(&first_byte), "{command}");
+    }
+
+    #[test]
+    fn a_short_command_budget_is_shared_among_the_queries() {
+        let sut = DnsCommands::new(
+            &dns_plan("app.example.net"),
+            Duration::from_secs(3),
+        );
+
+        let command = sut.xray.unwrap();
+        assert!(command.contains("timeout 1.000 bash -c"), "{command}");
+    }
 
     #[test]
     fn a_configured_path_is_quoted_wherever_it_appears() {
@@ -368,7 +560,7 @@ mod tests {
         })
         .unwrap();
 
-        let outcome = sut.gather("127.0.0.1", None).await;
+        let outcome = sut.gather("127.0.0.1", None, DnsPlan::default()).await;
 
         match outcome {
             SshOutcome::Unreachable(reason) => assert_ne!(reason, ""),

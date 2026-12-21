@@ -85,6 +85,7 @@ mod tests {
 }
 
 pub mod channel;
+pub mod dns;
 pub mod edge;
 pub mod geo;
 pub mod panel;

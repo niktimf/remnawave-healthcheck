@@ -1,6 +1,6 @@
 use crate::model::{Channel, Node, Snapshot, parse_ip};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 
 /// A cascade longer than this is a configuration mistake, not a topology.
@@ -222,6 +222,28 @@ pub fn hosts_to_resolve(snapshot: &Snapshot) -> BTreeSet<String> {
         .chain(destinations)
         .filter(|host| !host.is_empty() && parse_ip(host).is_none())
         .collect()
+}
+
+/// The hosts a config's proxying outbounds dial by name, each with the tags
+/// of the outbounds that dial it. The DNS checks ask the node itself for
+/// these, since Xray resolves them with the node's resolver when it dials.
+pub fn named_destinations(config: &Value) -> BTreeMap<String, Vec<String>> {
+    config
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(Outbound)
+        .filter_map(|outbound| {
+            let destination = outbound.destination()?;
+            parse_ip(&destination.address)
+                .is_none()
+                .then(|| (destination.address, outbound.name()))
+        })
+        .fold(BTreeMap::new(), |mut hosts, (host, tag)| {
+            hosts.entry(host).or_insert_with(Vec::new).push(tag);
+            hosts
+        })
 }
 
 /// One outbound of a config.

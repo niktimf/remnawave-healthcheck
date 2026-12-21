@@ -152,8 +152,12 @@ impl Judge {
             if let Some(outcome) = c.geo.get(&node.name) {
                 out.extend(self.geo.check_node(node, outcome));
             }
-            if let Some(outcome) = reached.and_then(|r| r.get(&node.name)) {
+            let outcome = reached.and_then(|r| r.get(&node.name));
+            if let Some(outcome) = outcome {
                 out.extend(self.ssh.check_node(node, outcome, now));
+            }
+            if let Some(SshOutcome::Reached(facts)) = outcome {
+                out.extend(facts.dns.check(node, &snapshot.resolved));
             }
         }
         out

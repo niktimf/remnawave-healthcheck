@@ -66,6 +66,21 @@ do its job (bad configuration, unreadable panel, undelivered Telegram message).
 - **Over SSH** (only what the API cannot tell) — containers running and healthy, inbound ports actually
   listening on a public address, node certificate expiry, and whether acme.sh renewal still works. A node
   that refuses SSH is one warning, not a wall of red.
+  Two rows check the node's DNS from the node itself. `cascade names`
+  resolves every domain an outbound of the node's profile dials
+  (`getent ahosts`): no address fails, naming the outbounds that cannot
+  dial; an address other than the one the runner got warns.
+  `xray dns` asks each plain UDP server in the profile's `dns.servers`
+  about the names in `REMNAWAVE_DNS_PROBE_NAMES`
+  (`youtube.com,whatsapp.com,instagram.com`; empty turns the row off),
+  once over UDP and once over TCP, with an NSID request, through
+  `/dev/udp` and `/dev/tcp` of bash, so the node needs no `dig`. The
+  row warns when the UDP answer is signed by another server, has another
+  code, is missing while TCP answered, or has no network (/16) in common
+  with the TCP one: something on the way answers UDP port 53 in the
+  server's place, as MSK-IX did for public resolvers in December 2026.
+  Xray asks its DNS over UDP, and with `IPOnDemand` routing a Russian
+  stub address would send the name to `geoip:ru` -> DIRECT.
 - **Through a real Xray tunnel** — every channel of the monitoring user's subscription, run with the
   exact outbound the panel served, its exit compared with the expected node's egress address by
   following the routing graph of the config profiles (cascades included).

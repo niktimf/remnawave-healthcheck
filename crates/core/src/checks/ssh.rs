@@ -415,6 +415,7 @@ mod tests {
             renewal: "/root/.acme.sh/beta.example.com/beta.example.com.conf:Le_Webroot='no'\n\
                       /root/.acme.sh/beta.example.com/beta.example.com.conf:Le_NextRenewTimeStr='2026-09-20T10:00:00Z'\n\
                       PORT80=open\n".into(),
+            ..Default::default()
         }
     }
 

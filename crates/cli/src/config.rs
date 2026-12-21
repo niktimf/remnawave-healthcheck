@@ -4,6 +4,7 @@
 use crate::judge::Judge;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use remnawave_healthcheck_core::checks::dns::ProbeNames;
 use remnawave_healthcheck_core::checks::edge::ExpectedEdges;
 use remnawave_healthcheck_core::checks::geo::GeoChecker;
 use remnawave_healthcheck_core::checks::panel::{
@@ -180,6 +181,15 @@ pub struct Args {
     /// instead of a warning
     #[arg(long, env = "REMNAWAVE_UNMONITORED_INBOUNDS", default_value = "")]
     pub unmonitored_inbounds: String,
+    /// Names the Xray DNS servers of each node are asked about over UDP and
+    /// over TCP from the node itself, separated by commas. A UDP answer that
+    /// differs from the TCP one warns. Empty asks nothing
+    #[arg(
+        long,
+        env = "REMNAWAVE_DNS_PROBE_NAMES",
+        default_value = "youtube.com,whatsapp.com,instagram.com"
+    )]
+    pub dns_probe_names: String,
     /// Skip the download through each tunnel
     #[arg(long, env = "REMNAWAVE_NO_DOWNLOAD")]
     pub no_download: bool,
@@ -214,6 +224,8 @@ pub struct Config {
     pub user_id: u64,
     pub telegram: Option<Telegram>,
     pub ssh: SshConfig,
+    /// What each node's Xray DNS is asked about.
+    pub dns_probe_names: ProbeNames,
     pub hwid: Option<Hwid>,
     pub concurrency: usize,
     pub probe_timeout: Duration,
@@ -249,6 +261,8 @@ impl Config {
         let download_url = parse_download_url(&args)?;
         let download = download(&args, &download_url);
         let judge = judge(&args, download_url)?;
+        let dns_probe_names: ProbeNames =
+            expectation(&args.dns_probe_names, "REMNAWAVE_DNS_PROBE_NAMES")?;
         let telegram = match (
             non_empty(args.telegram_bot_token),
             non_empty(args.telegram_chat_id),
@@ -295,6 +309,7 @@ impl Config {
                 ),
                 acme_dir: args.acme_dir.clone(),
             },
+            dns_probe_names,
             hwid,
             concurrency: args.concurrency,
             probe_timeout: Duration::from_secs(args.probe_timeout_secs),

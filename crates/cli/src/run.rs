@@ -9,6 +9,7 @@ use crate::judge::{self, Collected, ProbeResult, ProbeStage, SshStage};
 use crate::telegram::Notifier;
 use anyhow::Result;
 use chrono::{NaiveDate, Utc};
+use remnawave_healthcheck_core::checks::dns::DnsPlan;
 use remnawave_healthcheck_core::checks::edge::{EdgeLookup, EdgeName};
 use remnawave_healthcheck_core::checks::services::{
     self as service_checks, ExitPlan, ExitServices,
@@ -167,9 +168,10 @@ async fn ssh_all(snapshot: &Snapshot, config: &Config) -> SshStage {
         let (runner, name, address) =
             (Arc::clone(&runner), node.name.clone(), node.address.clone());
         let domain = node.domain().map(str::to_string);
+        let plan = DnsPlan::for_node(snapshot, node, &config.dns_probe_names);
         set.spawn(async move {
             let started = Instant::now();
-            let out = runner.gather(&address, domain.as_deref()).await;
+            let out = runner.gather(&address, domain.as_deref(), plan).await;
             match &out {
                 SshOutcome::Reached(_) => {
                     info!(node = %name, elapsed = ?started.elapsed(), "ssh: ok");

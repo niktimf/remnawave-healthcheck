@@ -1,6 +1,7 @@
 //! Domain types shared by every crate: what a check produces, what the panel
 //! describes, and the raw facts `io` collects for the checks to judge.
 
+use crate::checks::dns::DnsFacts;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -476,6 +477,8 @@ pub struct HostFacts {
     pub cert: Option<String>,
     /// acme.sh `Le_*` lines plus a `PORT80=open|closed` marker.
     pub renewal: String,
+    /// What the node's resolvers said about its DNS plan.
+    pub dns: DnsFacts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
