@@ -70,17 +70,26 @@ do its job (bad configuration, unreadable panel, undelivered Telegram message).
   resolves every domain an outbound of the node's profile dials
   (`getent ahosts`): no address fails, naming the outbounds that cannot
   dial; an address other than the one the runner got warns.
-  `xray dns` asks each plain UDP server in the profile's `dns.servers`
-  about the names in `REMNAWAVE_DNS_PROBE_NAMES`
-  (`youtube.com,whatsapp.com,instagram.com`; empty turns the row off),
-  once over UDP and once over TCP, with an NSID request, through
-  `/dev/udp` and `/dev/tcp` of bash, so the node needs no `dig`. The
-  row warns when the UDP answer is signed by another server, has another
-  code, is missing while TCP answered, or has no network (/16) in common
-  with the TCP one: something on the way answers UDP port 53 in the
-  server's place, as MSK-IX did for public resolvers in December 2026.
-  Xray asks its DNS over UDP, and with `IPOnDemand` routing a Russian
-  stub address would send the name to `geoip:ru` -> DIRECT.
+  `xray dns` asks the servers in the profile's `dns.servers` about the
+  names in `REMNAWAVE_DNS_PROBE_NAMES`
+  (`youtube.com,whatsapp.com,instagram.com`; empty turns the row off).
+  A plain server is asked once over UDP and once over TCP, with an NSID
+  request, through `/dev/udp` and `/dev/tcp` of bash, so the node needs
+  no `dig`. The row warns when the UDP answer is signed by another
+  server, has another code, is missing while TCP answered, or has no
+  network (/16) in common with the TCP one: something on the way answers
+  UDP port 53 in the server's place, as MSK-IX did for public resolvers
+  in December 2026. Xray asks such a server over UDP, and with
+  `IPOnDemand` routing a Russian stub address would send the name to
+  `geoip:ru` -> DIRECT.
+  An `https://` or `https+local://` server is asked the way Xray asks
+  it: the same query posted as `application/dns-message` (RFC 8484), by
+  curl on the node. A server that gives no address for a name warns
+  with the reason: curl's error, an HTTP status other than 200, a DNS
+  code other than NOERROR, an answer without an address. When no DoH
+  server gives an address for any name, the row fails: Xray asks its
+  servers one after another, so every new name then waits out the 4 s
+  timeout of each server and still gets no address to route by.
 - **Through a real Xray tunnel** — every channel of the monitoring user's subscription, run with the
   exact outbound the panel served, its exit compared with the expected node's egress address by
   following the routing graph of the config profiles (cascades included).

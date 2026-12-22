@@ -63,6 +63,17 @@ impl Verdict {
     pub fn fail(detail: impl Into<String>) -> Self {
         Self::new(Severity::Fail, detail)
     }
+
+    /// The worst severity of the parts with their details in order, joined
+    /// by `; `. No parts make an OK without a detail.
+    pub fn combined(parts: impl IntoIterator<Item = Self>) -> Self {
+        let (severities, details): (Vec<Severity>, Vec<String>) = parts
+            .into_iter()
+            .map(|part| (part.severity, part.detail))
+            .unzip();
+        let severity = severities.into_iter().max().unwrap_or(Severity::Ok);
+        Self::new(severity, details.join("; "))
+    }
 }
 
 #[cfg(test)]

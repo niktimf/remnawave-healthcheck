@@ -3,7 +3,7 @@
 
 use openssh::{KnownHosts, Session, SessionBuilder, Stdio};
 use remnawave_healthcheck_core::checks::dns::{
-    DnsFacts, DnsPlan, MARK, TCP, UDP, XrayProbe,
+    DOH, DnsFacts, DnsPlan, DohProbe, MARK, PlainProbe, TCP, UDP,
 };
 use remnawave_healthcheck_core::checks::ssh::{PORT80_CLOSED, PORT80_OPEN};
 use remnawave_healthcheck_core::model::{HostFacts, SshOutcome};
@@ -74,7 +74,7 @@ impl SshRunner {
             Some(c) => Some(run(&session, address, c, t).await),
             None => None,
         };
-        SshOutcome::Reached(HostFacts {
+        SshOutcome::Reached(Box::new(HostFacts {
             docker_ps,
             unhealthy,
             listening,
@@ -85,7 +85,7 @@ impl SshRunner {
                 cascades,
                 xray,
             },
-        })
+        }))
     }
 
     async fn connect(&self, address: &str) -> Result<Session, openssh::Error> {
@@ -179,9 +179,11 @@ impl Commands {
 
 /// The two DNS commands of a node's plan; `None` where the plan asks
 /// nothing. The query command is the one place a shell is nested: `/dev/udp`
-/// and `/dev/tcp` are bash's, and `timeout` has to cover the connect too. The
-/// nested script holds only an address and `\xHH` escapes made here, never
-/// configured text, so its one extra quoting level has nothing to undo.
+/// and `/dev/tcp` are bash's, `timeout` has to cover the connect too, and
+/// `printf` with `\xHH` is bash's. A plain step's script holds only an
+/// address and escapes made here. A DoH step's script holds the server's
+/// URL from the panel: it is quoted inside the script, and the script is
+/// quoted again as a whole.
 pub(crate) struct DnsCommands {
     pub cascades: Option<String>,
     pub xray: Option<String>,
@@ -204,20 +206,21 @@ impl DnsCommands {
                 .collect::<Vec<_>>()
                 .join("; ")
         });
-        let xray = (!plan.xray.is_empty()).then(|| Self::queries(plan, budget));
+        let asks_xray = !plan.plain.is_empty() || !plan.doh.is_empty();
+        let xray = asks_xray.then(|| Self::queries(plan, budget));
         Self { cascades, xray }
     }
 
-    /// Every probe over UDP and then over TCP, one query at a time. Each
-    /// waits its share of the budget at most, with one share kept back, so
-    /// a node where every server is silent still finishes inside it.
+    /// Every plain probe over UDP and then over TCP, then every DoH probe,
+    /// one query at a time. Each waits its share of the budget at most, with
+    /// one share kept back, so a node where every server is silent still
+    /// finishes inside it.
     fn queries(plan: &DnsPlan, budget: Duration) -> String {
-        let shares = u32::try_from(plan.xray.len() * 2 + 1).unwrap_or(u32::MAX);
+        let steps = plan.plain.len() * 2 + plan.doh.len() + 1;
+        let shares = u32::try_from(steps).unwrap_or(u32::MAX);
         let wait = Self::REPLY_WAIT.min(budget / shares).as_secs_f64();
-        plan.xray
-            .iter()
-            .enumerate()
-            .flat_map(|(index, probe)| {
+        let plain_steps =
+            plan.plain.iter().enumerate().flat_map(|(index, probe)| {
                 [
                     Self::query(
                         &format!("{index} {UDP}"),
@@ -230,9 +233,11 @@ impl DnsCommands {
                         &Self::tcp(probe),
                     ),
                 ]
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
+            });
+        let doh_steps = plan.doh.iter().enumerate().map(|(index, probe)| {
+            Self::doh(&format!("{index} {DOH}"), wait, probe)
+        });
+        plain_steps.chain(doh_steps).collect::<Vec<_>>().join("; ")
     }
 
     fn query(key: &str, wait: f64, script: &str) -> String {
@@ -244,7 +249,7 @@ impl DnsCommands {
     }
 
     /// One datagram out, the first datagram back.
-    fn udp(probe: &XrayProbe) -> String {
+    fn udp(probe: &PlainProbe) -> String {
         let (ip, port) = (probe.server.ip(), probe.server.port());
         let payload = Self::escaped(&probe.udp_payload());
         format!(
@@ -256,7 +261,7 @@ impl DnsCommands {
     /// The framed query out; back, the two length bytes are read and
     /// dropped, then exactly that many bytes, so the command ends with the
     /// reply instead of waiting for the server to close.
-    fn tcp(probe: &XrayProbe) -> String {
+    fn tcp(probe: &PlainProbe) -> String {
         let (ip, port) = (probe.server.ip(), probe.server.port());
         let payload = Self::escaped(&probe.tcp_payload());
         format!(
@@ -264,6 +269,24 @@ impl DnsCommands {
              && set -- $(dd bs=1 count=2 <&3 | od -An -tu1) \
              && dd bs=1 count=$(($1 * 256 + $2)) <&3"
         )
+    }
+
+    /// The query posted as Xray posts it (RFC 8484). curl writes the HTTP
+    /// status after the body, so an answer without a body still says
+    /// something; its own error line, if it gives up, joins the section
+    /// through `2>&1`. `--max-time` bounds the whole request, the name of
+    /// the server included.
+    fn doh(key: &str, wait: f64, probe: &DohProbe) -> String {
+        let payload = Self::escaped(&probe.payload());
+        let url = quote(probe.server.url().as_str());
+        let script = format!(
+            "printf '{payload}' | curl -sS --max-time {wait:.3} \
+             -H 'content-type: application/dns-message' \
+             -H 'accept: application/dns-message' \
+             --data-binary @- -w '\\n%{{http_code}}' {url} | od -An -v -tx1"
+        );
+        let script = quote(&script);
+        format!("echo '{MARK}{key}'; bash -c {script} 2>&1")
     }
 
     fn escaped(bytes: &[u8]) -> String {
@@ -349,11 +372,39 @@ mod tests {
                     tags: vec!["TO_EXIT".into()],
                 },
             ],
-            xray: vec![XrayProbe {
+            plain: vec![PlainProbe {
                 server: "77.88.8.8:53".parse().unwrap(),
                 name: "youtube.com".parse().unwrap(),
             }],
+            doh: Vec::new(),
         }
+    }
+
+    fn doh_plan(urls: &[&str]) -> DnsPlan {
+        let doh = urls
+            .iter()
+            .map(|url| DohProbe {
+                server: url.parse().unwrap(),
+                name: "youtube.com".parse().unwrap(),
+            })
+            .collect();
+        DnsPlan {
+            cascades: Vec::new(),
+            plain: Vec::new(),
+            doh,
+        }
+    }
+
+    /// The words of the script a DoH step runs under `bash -c`, after both
+    /// shells have unquoted it.
+    fn doh_script_words(command: &str) -> Vec<String> {
+        let (_mark, step) = command.split_once("; ").unwrap();
+        let step = shlex::split(step).unwrap();
+        let [bash, flag, script, redirect] = step.as_slice() else {
+            panic!("not `bash -c <script> 2>&1`: {step:?}");
+        };
+        assert_eq!([bash, flag, redirect], ["bash", "-c", "2>&1"]);
+        shlex::split(script).unwrap()
     }
 
     #[test]
@@ -384,7 +435,7 @@ mod tests {
         let sut = DnsCommands::new(&plan, Duration::from_secs(30));
 
         let command = sut.xray.unwrap();
-        let first_byte = format!("\\x{:02x}", plan.xray[0].udp_payload()[0]);
+        let first_byte = format!("\\x{:02x}", plan.plain[0].udp_payload()[0]);
         assert!(
             command.contains(&format!("echo '{MARK}0 {UDP}'")),
             "{command}"
@@ -397,6 +448,77 @@ mod tests {
         assert!(command.contains("/dev/udp/77.88.8.8/53"), "{command}");
         assert!(command.contains("/dev/tcp/77.88.8.8/53"), "{command}");
         assert!(command.contains(&first_byte), "{command}");
+    }
+
+    #[test]
+    fn a_doh_query_posts_the_payload_to_the_server_as_xray_does() {
+        let plan = doh_plan(&["https+local://1.1.1.1/dns-query"]);
+
+        let sut = DnsCommands::new(&plan, Duration::from_secs(30));
+
+        let command = sut.xray.unwrap();
+        assert!(
+            command.starts_with(&format!("echo '{MARK}0 {DOH}'; ")),
+            "{command}"
+        );
+        let words = doh_script_words(&command);
+        assert!(words[1].starts_with("\\x68\\x63"), "{}", words[1]);
+        assert_eq!(
+            words[..1].iter().chain(&words[2..]).collect::<Vec<_>>(),
+            [
+                "printf",
+                "|",
+                "curl",
+                "-sS",
+                "--max-time",
+                "3.000",
+                "-H",
+                "content-type: application/dns-message",
+                "-H",
+                "accept: application/dns-message",
+                "--data-binary",
+                "@-",
+                "-w",
+                "\\n%{http_code}",
+                "https://1.1.1.1/dns-query",
+                "|",
+                "od",
+                "-An",
+                "-v",
+                "-tx1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hostile_doh_url_reaches_curl_as_one_word() {
+        let url = "https://1.1.1.1/q'$(touch x)\"y";
+        let plan = doh_plan(&[url]);
+        let expected = plan.doh[0].server.url().as_str().to_owned();
+
+        let sut = DnsCommands::new(&plan, Duration::from_secs(30));
+
+        let words = doh_script_words(&sut.xray.unwrap());
+        assert!(words.contains(&expected), "{words:?}");
+        assert!(expected.contains("'$(touch"), "{expected}");
+    }
+
+    #[test]
+    fn doh_queries_take_a_share_of_the_budget_each() {
+        let plan = DnsPlan {
+            doh: doh_plan(&[
+                "https+local://1.1.1.1/dns-query",
+                "https+local://8.8.8.8/dns-query",
+            ])
+            .doh,
+            ..dns_plan("app.example.net")
+        };
+
+        let sut = DnsCommands::new(&plan, Duration::from_secs(3));
+
+        let command = sut.xray.unwrap();
+        assert!(command.contains("timeout 0.600 bash -c"), "{command}");
+        assert!(command.contains("--max-time 0.600"), "{command}");
     }
 
     #[test]

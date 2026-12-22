@@ -483,7 +483,8 @@ pub struct HostFacts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshOutcome {
-    Reached(HostFacts),
+    /// Boxed: the facts are ten times the size of the reason.
+    Reached(Box<HostFacts>),
     /// Why the session could not be opened, in ssh's own words.
     Unreachable(String),
 }

@@ -423,12 +423,12 @@ mod tests {
     fn reached(mutate: impl FnOnce(&mut HostFacts)) -> SshOutcome {
         let mut facts = healthy();
         mutate(&mut facts);
-        SshOutcome::Reached(facts)
+        SshOutcome::Reached(Box::new(facts))
     }
 
     #[test]
     fn a_healthy_host_is_four_ok_results_in_order() {
-        let outcome = SshOutcome::Reached(healthy());
+        let outcome = SshOutcome::Reached(Box::new(healthy()));
         let sut = checker();
 
         let results = sut.check_node(&node(), &outcome, now());

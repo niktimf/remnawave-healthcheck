@@ -313,13 +313,13 @@ mod tests {
     use serde_json::json;
 
     fn healthy_ssh() -> SshOutcome {
-        SshOutcome::Reached(HostFacts {
+        SshOutcome::Reached(Box::new(HostFacts {
             docker_ps: "remnanode\trunning\n".into(),
             listening: "LISTEN 0 4096 0.0.0.0:443 0.0.0.0:*\n".into(),
             cert: Some("notAfter=Nov 20 10:00:00 2036 GMT\n".into()),
             renewal: "PORT80=open\n".into(),
             ..Default::default()
-        })
+        }))
     }
 
     /// A geocheck that completed, in the shape the panel stores it.

@@ -10,6 +10,7 @@ description = "Domain model, routing-graph resolution, checks and reporting for 
 [dependencies]
 chrono.workspace = true
 hickory-proto.workspace = true
+http.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
