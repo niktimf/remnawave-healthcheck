@@ -193,6 +193,9 @@ impl DnsCommands {
     /// The longest one reply is waited for, before the command's budget is
     /// shared out among its queries.
     const REPLY_WAIT: Duration = Duration::from_secs(3);
+    /// The most a DoH step passes on: the largest DNS message, then the
+    /// newline and the three digits of the HTTP status.
+    const DOH_OUTPUT_MAX: usize = u16::MAX as usize + 4;
 
     pub(crate) fn new(plan: &DnsPlan, budget: Duration) -> Self {
         let cascades = (!plan.cascades.is_empty()).then(|| {
@@ -275,15 +278,20 @@ impl DnsCommands {
     /// status after the body, so an answer without a body still says
     /// something; its own error line, if it gives up, joins the section
     /// through `2>&1`. `--max-time` bounds the whole request, the name of
-    /// the server included.
+    /// the server included. `--globoff` keeps curl from expanding `[1-9]`
+    /// and `{a,b}` of a URL into many requests, which Xray does not do.
+    /// `head -c` passes on no more than a DNS message: a longer body loses
+    /// its status and reads as garbled.
     fn doh(key: &str, wait: f64, probe: &DohProbe) -> String {
         let payload = Self::escaped(&probe.payload());
         let url = quote(probe.server.url().as_str());
+        let limit = Self::DOH_OUTPUT_MAX;
         let script = format!(
-            "printf '{payload}' | curl -sS --max-time {wait:.3} \
+            "printf '{payload}' | curl -sS --globoff --max-time {wait:.3} \
              -H 'content-type: application/dns-message' \
              -H 'accept: application/dns-message' \
-             --data-binary @- -w '\\n%{{http_code}}' {url} | od -An -v -tx1"
+             --data-binary @- -w '\\n%{{http_code}}' {url} \
+             | head -c {limit} | od -An -v -tx1"
         );
         let script = quote(&script);
         format!("echo '{MARK}{key}'; bash -c {script} 2>&1")
@@ -470,6 +478,7 @@ mod tests {
                 "|",
                 "curl",
                 "-sS",
+                "--globoff",
                 "--max-time",
                 "3.000",
                 "-H",
@@ -481,6 +490,10 @@ mod tests {
                 "-w",
                 "\\n%{http_code}",
                 "https://1.1.1.1/dns-query",
+                "|",
+                "head",
+                "-c",
+                "65539",
                 "|",
                 "od",
                 "-An",
