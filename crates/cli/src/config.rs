@@ -15,7 +15,7 @@ use remnawave_healthcheck_core::checks::usage::{DropRatio, UsageChecker};
 use remnawave_healthcheck_core::checks::youtube::ExpectedYoutube;
 use remnawave_healthcheck_io::probe::{DOWNLOAD_SILENCE, DownloadTarget};
 use remnawave_healthcheck_io::{Hwid, SshConfig};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -229,7 +229,8 @@ pub struct Config {
     pub hwid: Option<Hwid>,
     pub concurrency: usize,
     pub probe_timeout: Duration,
-    pub echo_url: String,
+    echo_url: reqwest::Url,
+    echo_port: NonZeroU16,
     /// `None` with `--no-download`.
     pub download: Option<DownloadTarget>,
     pub xray_cache: PathBuf,
@@ -258,6 +259,13 @@ fn non_empty(value: Option<String>) -> Option<String> {
 
 impl Config {
     pub fn from_args(args: Args) -> Result<Self> {
+        let echo_url: reqwest::Url =
+            expectation(&args.echo_url, "REMNAWAVE_ECHO_URL")?;
+        let echo_port = echo_url
+            .port_or_known_default()
+            .filter(|_| matches!(echo_url.scheme(), "http" | "https"))
+            .and_then(NonZeroU16::new)
+            .context("REMNAWAVE_ECHO_URL must be an HTTP or HTTPS URL with a nonzero port")?;
         let download_url = parse_download_url(&args)?;
         let download = download(&args, &download_url);
         let judge = judge(&args, download_url)?;
@@ -313,7 +321,8 @@ impl Config {
             hwid,
             concurrency: args.concurrency,
             probe_timeout: Duration::from_secs(args.probe_timeout_secs),
-            echo_url: args.echo_url,
+            echo_url,
+            echo_port,
             download,
             xray_cache: args.xray_cache,
             panel_timeout: Duration::from_secs(args.panel_timeout_secs),
@@ -334,6 +343,14 @@ impl Config {
             github_token: non_empty(args.github_token),
             run_url: github_run_url(|k| std::env::var(k).ok()),
         })
+    }
+
+    pub fn echo_url(&self) -> &reqwest::Url {
+        &self.echo_url
+    }
+
+    pub const fn echo_port(&self) -> NonZeroU16 {
+        self.echo_port
     }
 }
 
@@ -385,8 +402,7 @@ fn judge(args: &Args, download_url: reqwest::Url) -> Result<Judge> {
     })
 }
 
-/// A list of expectations from one variable, refused with that variable
-/// named, so the message says what to fix.
+/// A setting refused with its variable named, so the message says what to fix.
 fn expectation<T>(text: &str, variable: &'static str) -> Result<T>
 where
     T: std::str::FromStr,
@@ -667,5 +683,33 @@ mod tests {
         });
 
         assert_eq!(url, None);
+    }
+
+    #[rstest]
+    #[case::https("https://echo.example.com/ip", 443)]
+    #[case::http("http://echo.example.com/ip", 80)]
+    #[case::explicit("https://echo.example.com:8443/ip", 8443)]
+    #[case::lowest_port("https://echo.example.com:1/ip", 1)]
+    fn the_echo_url_sets_the_probe_destination_port(
+        #[case] url: &str,
+        #[case] expected: u16,
+    ) {
+        let args = args(&["--echo-url", url]);
+
+        let sut = Config::from_args(args).unwrap();
+
+        assert_eq!(sut.echo_port().get(), expected);
+    }
+
+    #[rstest]
+    #[case::malformed("not a url")]
+    #[case::unsupported_scheme("ftp://echo.example.com:443/ip")]
+    #[case::zero_port("https://echo.example.com:0/ip")]
+    fn an_invalid_echo_url_is_refused_by_name(#[case] url: &str) {
+        let args = args(&["--echo-url", url]);
+
+        let err = Config::from_args(args).unwrap_err();
+
+        assert!(err.to_string().contains("REMNAWAVE_ECHO_URL"), "{err:#}");
     }
 }

@@ -229,7 +229,7 @@ async fn xhttp_all(
             continue;
         }
         if !matches!(
-            checks::channel::precheck(channel, snapshot),
+            checks::channel::precheck(channel, snapshot, config.echo_port()),
             Precheck::Probe(_)
         ) {
             continue;
@@ -306,7 +306,7 @@ async fn probe_all(snapshot: &Snapshot, config: &Config) -> ProbeStage {
     let mut list = Vec::new();
     let mut set = JoinSet::new();
     for (idx, channel) in snapshot.channels.iter().enumerate() {
-        match checks::channel::precheck(channel, snapshot) {
+        match checks::channel::precheck(channel, snapshot, config.echo_port()) {
             Precheck::Decided(r) => list.push((idx, ProbeResult::Decided(r))),
             // A selector has no tunnel of its own; its verdict is the
             // balancer check, once the candidates' tunnels are in.
@@ -320,11 +320,9 @@ async fn probe_all(snapshot: &Snapshot, config: &Config) -> ProbeStage {
                     .cloned()
                     .expect("a probeable channel carries an outbound");
                 let expect = expect.name.clone();
-                let (timeout, echo, download) = (
-                    config.probe_timeout,
-                    config.echo_url.clone(),
-                    config.download.clone(),
-                );
+                let timeout = config.probe_timeout;
+                let echo = config.echo_url().clone();
+                let download = config.download.clone();
                 set.spawn(async move {
                     let _permit = limit
                         .acquire_owned()
@@ -334,7 +332,7 @@ async fn probe_all(snapshot: &Snapshot, config: &Config) -> ProbeStage {
                         &binary,
                         &outbound,
                         timeout,
-                        &echo,
+                        echo.as_str(),
                         download.as_ref(),
                     )
                     .await;
@@ -380,7 +378,8 @@ async fn services_all(
         return Vec::new();
     };
     let egress = judge::egress_by_node(snapshot, geo);
-    let plans = service_checks::plan(snapshot, &tunnels, &egress);
+    let plans =
+        service_checks::plan(snapshot, &tunnels, &egress, config.echo_port());
     if config.no_services {
         return plans
             .iter()

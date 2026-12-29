@@ -10,6 +10,7 @@ use crate::topology::Resolver;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 
 /// The three ways a pre-probe examination ends: probe it, here is the result,
 /// or it is a selector and its verdict waits for the other channels.
@@ -23,12 +24,16 @@ pub enum Precheck<'a> {
 /// Resolve the expected exit and rule out channels that must not be probed:
 /// an unresolvable route, a disabled exit node, a config the subscription never
 /// served (probing `Null` would blame the tunnel after two full timeouts).
-pub fn precheck<'a>(channel: &Channel, snapshot: &'a Snapshot) -> Precheck<'a> {
+pub fn precheck<'a>(
+    channel: &Channel,
+    snapshot: &'a Snapshot,
+    echo_port: NonZeroU16,
+) -> Precheck<'a> {
     let name = channel.name();
     if channel.served.is_selector() {
         return Precheck::Selector;
     }
-    let expect = match Resolver::new(snapshot).exit_of(channel) {
+    let expect = match Resolver::new(snapshot).exit_of(channel, echo_port) {
         Ok(expect) => expect,
         Err(e) => {
             return Precheck::Decided(CheckResult::fail(
@@ -420,6 +425,8 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
+    const ECHO_PORT: NonZeroU16 = NonZeroU16::new(443).unwrap();
+
     fn snapshot(outbound: Value) -> Snapshot {
         let served = if outbound.is_null() {
             Served::Nothing
@@ -511,7 +518,7 @@ mod tests {
     fn a_selector_has_no_exit_of_its_own_and_is_not_probed() {
         let s = snapshot_with_selector(vec![candidate_of_the_first_channel()]);
 
-        let precheck = precheck(&s.channels[1], &s);
+        let precheck = precheck(&s.channels[1], &s, ECHO_PORT);
 
         assert!(matches!(precheck, Precheck::Selector), "{precheck:?}");
     }
@@ -590,7 +597,7 @@ mod tests {
     fn a_probeable_channel_yields_its_expected_exit() {
         let s = snapshot(json!({"protocol": "vless"}));
 
-        let precheck = precheck(&s.channels[0], &s);
+        let precheck = precheck(&s.channels[0], &s, ECHO_PORT);
 
         match precheck {
             Precheck::Probe(node) => assert_eq!(node.name, "beta"),
@@ -602,7 +609,7 @@ mod tests {
     fn a_channel_the_subscription_never_served_fails_without_a_probe() {
         let s = snapshot(Value::Null);
 
-        let result = decided(precheck(&s.channels[0], &s));
+        let result = decided(precheck(&s.channels[0], &s, ECHO_PORT));
 
         assert_eq!(result.name, "channel beta direct (beta.example.com:443)");
         assert_eq!(result.severity, Severity::Fail);
@@ -619,7 +626,7 @@ mod tests {
         let mut s = snapshot(json!({"protocol": "vless"}));
         s.nodes[0].is_disabled = true;
 
-        let result = decided(precheck(&s.channels[0], &s));
+        let result = decided(precheck(&s.channels[0], &s, ECHO_PORT));
 
         assert_eq!(result.severity, Severity::Warn);
         assert!(result.detail.contains("beta"), "{}", result.detail);
@@ -630,7 +637,7 @@ mod tests {
         let mut s = snapshot(json!({"protocol": "vless"}));
         s.channels[0].profile_uuid = None;
 
-        let result = decided(precheck(&s.channels[0], &s));
+        let result = decided(precheck(&s.channels[0], &s, ECHO_PORT));
 
         assert_eq!(result.severity, Severity::Fail);
         assert!(

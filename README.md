@@ -93,6 +93,15 @@ do its job (bad configuration, unreadable panel, undelivered Telegram message).
 - **Through a real Xray tunnel** — every channel of the monitoring user's subscription, run with the
   exact outbound the panel served, its exit compared with the expected node's egress address by
   following the routing graph of the config profiles (cascades included).
+  To predict that exit, the checker follows rules for the inbound and the
+  TCP destination port of `REMNAWAVE_ECHO_URL` (443 by default). The URL
+  must use HTTP or HTTPS and is validated at startup. For example,
+  a rule blocking SMTP on port 25 leaves the HTTPS probe on its usual
+  route. A rule blocking the probe itself still fails the check.
+  Use the final echo URL without redirects. The service and download
+  checks assume that their requests leave through the same exit as the
+  echo request. The predictor only follows rules tied to the inbound
+  and does not evaluate address or domain filters.
   Once a tunnel shows its exit, a 1 MB file (`REMNAWAVE_DOWNLOAD_URL`) is
   downloaded through it `REMNAWAVE_DOWNLOAD_ATTEMPTS` times (3), one after
   another, each on a connection of its own. A CDN edge that holds the tail

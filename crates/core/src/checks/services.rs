@@ -16,6 +16,7 @@ use super::youtube::{self, Country, CountryCode};
 use crate::model::{Channel, CheckResult, Node, Snapshot, node_check};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 use url::Url;
 
 /// One service, probed with one request.
@@ -510,11 +511,13 @@ pub fn plan<'a>(
     snapshot: &'a Snapshot,
     tunnels: &HashMap<usize, IpAddr>,
     egress: &HashMap<&str, IpAddr>,
+    echo_port: NonZeroU16,
 ) -> Vec<ExitPlan<'a>> {
     let mut exits: Vec<&Node> = Vec::new();
     let mut through: HashMap<&str, &Channel> = HashMap::new();
     for (idx, channel) in snapshot.channels.iter().enumerate() {
-        let Precheck::Probe(exit) = precheck(channel, snapshot) else {
+        let Precheck::Probe(exit) = precheck(channel, snapshot, echo_port)
+        else {
             continue;
         };
         if !exits.iter().any(|e| e.name == exit.name) {
@@ -709,6 +712,8 @@ mod tests {
     use crate::model::{Profile, Served, Severity, parse_ip};
     use rstest::rstest;
     use serde_json::json;
+
+    const ECHO_PORT: NonZeroU16 = NonZeroU16::new(443).unwrap();
 
     fn response(status: u16, location: Option<&str>, body: &str) -> Response {
         Response {
@@ -1112,7 +1117,7 @@ mod tests {
             (2, ip("192.0.2.9")),
         ]);
 
-        let plans = plan(&s, &tunnels, &egress());
+        let plans = plan(&s, &tunnels, &egress(), ECHO_PORT);
 
         assert_eq!(
             summary(&plans),
@@ -1132,7 +1137,7 @@ mod tests {
         let tunnels =
             HashMap::from([(1, ip("198.51.100.7")), (2, ip("192.0.2.1"))]);
 
-        let plans = plan(&s, &tunnels, &egress());
+        let plans = plan(&s, &tunnels, &egress(), ECHO_PORT);
 
         assert_eq!(summary(&plans)[0], ("de".into(), Ok("de third".into())));
     }
@@ -1142,7 +1147,7 @@ mod tests {
         let s = snapshot();
         let tunnels = HashMap::from([(0, ip("198.51.100.7"))]);
 
-        let plans = plan(&s, &tunnels, &egress());
+        let plans = plan(&s, &tunnels, &egress(), ECHO_PORT);
 
         assert_eq!(summary(&plans)[0], ("de".into(), Err(Skip::NoTunnel)));
     }
@@ -1152,7 +1157,7 @@ mod tests {
         let s = snapshot();
         let tunnels = HashMap::from([(0, ip("192.0.2.1"))]);
 
-        let plans = plan(&s, &tunnels, &HashMap::new());
+        let plans = plan(&s, &tunnels, &HashMap::new(), ECHO_PORT);
 
         assert_eq!(summary(&plans)[0], ("de".into(), Err(Skip::EgressUnknown)));
     }
